@@ -392,3 +392,21 @@ def test_other_interest_types_keep_a_null_coupon(interest_type: str | None) -> N
     record = _parse_item(_item(interest_type, None))
     assert record is not None
     assert record.coupon is None
+
+
+@respx.mock
+def test_broken_record_500_is_not_retried(tmp_path: Path) -> None:
+    # A BondCentral 500 is a record the API cannot serialise; it never succeeds on retry. Each
+    # broken URL must be requested once, so ~2.3k broken records cost minutes, not ~24 h.
+    respx.get(URL, params={"page": "1", "size": "100"}).mock(
+        return_value=httpx.Response(200, json=_PAGE_1)
+    )
+    full = respx.get(URL, params={"page": "2", "size": "100"}).mock(
+        return_value=httpx.Response(500)
+    )
+    slices = respx.get(URL, params={"size": "10"}).mock(return_value=httpx.Response(500))
+    records = respx.get(URL, params={"size": "1"}).mock(return_value=httpx.Response(500))
+    list(_source(tmp_path).iter_records(AS_OF, max_pages=2))  # page 2 is lost, not fatal
+    assert full.call_count == 1
+    urls = [str(c.request.url) for c in (*slices.calls, *records.calls)]
+    assert urls and len(urls) == len(set(urls))

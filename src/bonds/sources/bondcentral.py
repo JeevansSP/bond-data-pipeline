@@ -50,6 +50,13 @@ _LADDER_STEP: Final = 10  # a failed page of n records is re-read as 10 pages of
 # outage. So unreachable pages skip the size ladder, and this many in a row abort the pull. (Two,
 # not one: a single refused page mid-crawl must not discard a nearly complete snapshot.)
 _UNREACHABLE: Final = (httpx.ConnectError, httpx.ConnectTimeout)
+# A 500 here is a record the API cannot serialise, and it fails the same way on every attempt:
+# across 23 daily runs (2026-10-14..11-14, ~19.6k page requests on 2026-11-12 alone) no 500 ever
+# turned into a 200 on retry. The size ladder is the recovery, so the client's 5-attempt backoff
+# only added ~15 s per broken window. After the 2026-11-11 relaunch the feed grew to ~42k records
+# with ~2.3k broken ones, and that backoff stretched the pull to ~24 h, past the next scheduled
+# run. Gateway errors (502/503/504) and 429 still retry: those are the edge, not the record.
+_NO_RETRY_STATUSES: Final = frozenset({500})
 _MAX_UNREACHABLE_PAGES: Final = 2
 _ZERO_INTEREST: Final = "ZERO"  # canonical zero-coupon interest type (bonds.models)
 
@@ -78,6 +85,7 @@ class BondCentralSource(MetricsCollector):
             _URL,
             params={"page": str(page), "size": str(size)},
             headers={"Accept": "application/json", "Origin": _ORIGIN},
+            no_retry_statuses=_NO_RETRY_STATUSES,
         )
         payload: dict[str, Any] = response.json()  # raises ValueError on a non-JSON 200
         if not isinstance(payload, dict):
