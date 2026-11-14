@@ -17,6 +17,15 @@ class DataUnavailable(SourceError):  # noqa: N818 — deliberate name; it is a c
     """
 
 
+class SourceUnreachable(SourceError):  # noqa: N818 — parallels DataUnavailable
+    """Raised when a source's host refuses or times out every connection (an upstream outage).
+
+    Distinct from a plain :class:`SourceError` so a pipeline can tell "the provider is down"
+    (nothing we can fix; tolerate while the last good snapshot is fresh) from "the provider
+    answered with something we cannot parse" (a bug or a layout change; always fail).
+    """
+
+
 @runtime_checkable
 class Source(Protocol):
     """Minimal interface every connector implements for identification/auditing."""

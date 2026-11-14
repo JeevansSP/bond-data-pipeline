@@ -23,7 +23,7 @@ from bonds.http import ThrottledClient
 from bonds.logging import get_logger
 from bonds.models import InstrumentType, SecurityRecord, normalize_interest_type
 from bonds.quality.metrics import MetricsCollector
-from bonds.sources.base import SourceError
+from bonds.sources.base import SourceError, SourceUnreachable
 
 logger = get_logger(__name__)
 
@@ -215,7 +215,7 @@ class BondCentralSource(MetricsCollector):
                 )
                 logger.warning("bondcentral.page_skipped", page=page, error=str(exc)[:80])
                 if consecutive_unreachable >= _MAX_UNREACHABLE_PAGES:
-                    raise SourceError(
+                    raise SourceUnreachable(
                         f"BondCentral: host unreachable ({exc!s:.80}) on "
                         f"{consecutive_unreachable} pages in a row; aborting"
                     ) from exc

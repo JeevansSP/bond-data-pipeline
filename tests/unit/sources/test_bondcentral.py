@@ -227,10 +227,10 @@ def test_unreachable_host_aborts_after_two_pages_without_sub_paging(tmp_path: Pa
     # 2026-11-03..05: the host refused every connection, and the pull walked all 31 skip-budget
     # pages (~18 min). A refused connection is the host being down, not a broken window: no
     # size ladder, and two such pages in a row end the pull.
-    from bonds.sources.base import SourceError
+    from bonds.sources.base import SourceUnreachable
 
     route = respx.get(URL).mock(side_effect=httpx.ConnectError("[Errno 61] Connection refused"))
-    with pytest.raises(SourceError, match="host unreachable"):
+    with pytest.raises(SourceUnreachable, match="host unreachable"):
         list(_source(tmp_path).iter_records(AS_OF))
     sizes = {call.request.url.params["size"] for call in route.calls}
     pages = {call.request.url.params["page"] for call in route.calls}

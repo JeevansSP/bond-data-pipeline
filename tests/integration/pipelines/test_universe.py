@@ -13,6 +13,7 @@ from sqlalchemy import delete, select, text
 
 from bonds.models import InstrumentType, SecurityRecord
 from bonds.pipelines import RunStatus, UniversePipeline
+from bonds.sources.base import SourceUnreachable
 from bonds.storage import (
     Database,
     IngestionRun,
@@ -309,3 +310,53 @@ def test_cross_source_reconciliation_flags_coupon_mismatch(database: Database) -
                 s.execute(delete(Security).where(Security.source == src))
                 s.execute(delete(IngestionRun).where(IngestionRun.source == src))
                 s.execute(text("DELETE FROM data_quality_checks WHERE source=:s"), {"s": src})
+
+
+class DownUniverseSource:
+    """A :class:`UniverseFetcher` whose host refuses every connection (an upstream outage)."""
+
+    name = SOURCE
+
+    def iter_records(
+        self, as_of: dt.date, *, size: int = 100, max_pages: int | None = None
+    ) -> Iterator[SecurityRecord]:
+        if as_of:  # always true; keeps the trailing yield reachable so this is a generator
+            raise SourceUnreachable("host unreachable ([Errno 61] Connection refused)")
+        yield from ()
+
+
+def _status(database: Database, run_date: dt.date) -> str:
+    with database.session() as s:
+        return s.execute(
+            select(IngestionRun.status).where(
+                IngestionRun.source == SOURCE, IngestionRun.run_date == run_date
+            )
+        ).scalar_one()
+
+
+def test_outage_with_fresh_snapshot_is_skipped(database: Database) -> None:
+    UniversePipeline(database, source=FakeUniverseSource([_rec(ISIN_A, "AAA")])).run(DAY1)
+    result = UniversePipeline(database, source=DownUniverseSource(), max_stale_days=7).run(DAY2)
+    assert result.status is RunStatus.SKIPPED
+    assert result.message is not None and f"keeping the {DAY1} snapshot" in result.message
+    assert _status(database, DAY2) == "skipped"
+
+
+def test_outage_past_the_stale_limit_fails(database: Database) -> None:
+    UniversePipeline(database, source=FakeUniverseSource([_rec(ISIN_A, "AAA")])).run(DAY1)
+    result = UniversePipeline(database, source=DownUniverseSource(), max_stale_days=6).run(DAY2)
+    assert result.status is RunStatus.FAILED
+    assert _status(database, DAY2) == "failed"
+
+
+def test_outage_with_no_snapshot_ever_fails(database: Database) -> None:
+    result = UniversePipeline(database, source=DownUniverseSource()).run(DAY2)
+    assert result.status is RunStatus.FAILED
+
+
+def test_outage_ignores_an_older_skipped_run_as_a_snapshot(database: Database) -> None:
+    """A SKIPPED outage day must not reset the clock: only a SUCCESS counts as a snapshot."""
+    UniversePipeline(database, source=FakeUniverseSource([_rec(ISIN_A, "AAA")])).run(DAY1)
+    down = UniversePipeline(database, source=DownUniverseSource(), max_stale_days=10)
+    assert down.run(DAY1 + dt.timedelta(days=5)).status is RunStatus.SKIPPED
+    assert down.run(DAY1 + dt.timedelta(days=11)).status is RunStatus.FAILED
