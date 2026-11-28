@@ -33,6 +33,8 @@ logger = get_logger(__name__)
 SOURCE: Final = "derived"
 DATASET: Final = "derived.liquidity"
 
+LIQUIDITY_LOOKBACK_DAYS: Final = 366
+
 ACTIVE_MARKET_MIN_DAYS_TRADED_3M: Final = 15
 """Distinct trading days in the last 3 months for a market to count as active.
 
@@ -60,7 +62,7 @@ def _window_params(as_of: dt.date) -> dict[str, object]:
         "as_of_date": as_of,
         "d30": as_of - dt.timedelta(days=30),
         "d91": as_of - dt.timedelta(days=91),
-        "d366": as_of - dt.timedelta(days=366),
+        "d366": as_of - dt.timedelta(days=LIQUIDITY_LOOKBACK_DAYS),
         "cap_days": TRADED_PRICE_CAP_DAYS,
         "min_days": ACTIVE_MARKET_MIN_DAYS_TRADED_3M,
         "min_prints": ACTIVE_MARKET_MIN_PRINTS_3M,

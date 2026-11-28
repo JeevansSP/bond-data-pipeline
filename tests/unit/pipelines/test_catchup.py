@@ -138,7 +138,9 @@ class _FakeTradePipeline:
 
 def _snapshot_pipeline(label: str, runs: dict[str, list[dt.date]]) -> type:
     class _Fake:
-        def __init__(self, database: Any, *, source: Any = None) -> None:
+        def __init__(
+            self, database: Any, *, source: Any = None, lookback_days: int | None = None
+        ) -> None:
             # UniversePipeline serves two connectors: BondCentral daily and CDSL half-yearly.
             self._label = label if source is None else f"{label}_{type(source).__name__}"
             _SOURCES_SEEN.setdefault(self._label, []).append(source)
@@ -160,6 +162,7 @@ def orchestration(
     monkeypatch: pytest.MonkeyPatch, backfill_calls: dict[str, list[tuple[dt.date, dt.date]]]
 ) -> dict[str, list[dt.date]]:
     """Patch every pipeline catch_up() constructs with call-recording fakes."""
+    monkeypatch.setattr(catchup, "_stale_derived_days", lambda *a, **kw: [])
     snapshot_runs: dict[str, list[dt.date]] = {}
     _FakeTradePipeline.runs = {}
     _SOURCES_SEEN.clear()

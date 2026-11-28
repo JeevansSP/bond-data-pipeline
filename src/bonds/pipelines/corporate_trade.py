@@ -5,9 +5,9 @@ Two feeds, one table (``corporate_trades``):
 * BSE Trade & Settlement — one JSON file per day.
 * NSE Trade & Settlement — one CSV per (max 7-day) window.
 
-Loads are lake-first (a landed raw file is parsed without re-downloading) and idempotent by
-delete-and-replace over the (source, window) being loaded — the feeds publish no transaction
-ids, so an upsert key does not exist at this grain.
+Loads reuse landed files. Each exchange window replaces the trading days whose published
+transactions changed. Counts include duplicate prints because the exchanges supply no
+transaction identifiers.
 """
 
 from __future__ import annotations

@@ -123,11 +123,17 @@ notify_failure() {
 # --- ensure the Postgres container is up and accepting connections ---
 if command -v docker >/dev/null 2>&1; then
   ensure_docker_daemon || true  # fall through: the ingest fails loudly below if it is still down
-  log "starting Postgres container"
-  if docker compose up -d postgres >>"$LOG_FILE" 2>&1; then
-    DOCKER_STARTED=1  # stop it in cleanup, even if the ingest itself fails
+  if running_pg="$(docker compose ps --status running -q postgres 2>>"$LOG_FILE")"; then
+    if [ -n "$running_pg" ]; then
+      log "using running Postgres container"
+    elif docker compose up -d postgres >>"$LOG_FILE" 2>&1; then
+      DOCKER_STARTED=1
+    else
+      log "WARN: could not start Postgres"
+    fi
   else
-    log "WARN: 'docker compose up' failed — is Docker running?"
+    log "WARN: could not determine initial Postgres state"
+    docker compose up -d postgres >>"$LOG_FILE" 2>&1 || log "WARN: could not start Postgres"
   fi
   for i in $(seq 1 30); do
     if docker compose exec -T postgres pg_isready -q >/dev/null 2>&1; then

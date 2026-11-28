@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections import Counter
 from enum import StrEnum
+from itertools import pairwise
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
@@ -54,12 +55,15 @@ from bonds.sources.nse import NseSource
 from bonds.sources.nse import derive_securities as derive_nse_securities
 from bonds.sources.nse_cbm import NseCbmDailySource
 from bonds.storage import Database
+from bonds.storage.bondcentral_pages import compact_snapshot, snapshot_dirs
 
 app = typer.Typer(add_completion=False, help="Indian bond market data pipelines.")
 db_app = typer.Typer(help="Database bootstrap/maintenance.")
+lake_app = typer.Typer(help="Raw data lake maintenance.")
 ingest_app = typer.Typer(help="Run ingestion pipelines.")
 dq_app = typer.Typer(help="Data-quality assessment.")
 app.add_typer(db_app, name="db")
+app.add_typer(lake_app, name="lake")
 app.add_typer(ingest_app, name="ingest")
 app.add_typer(dq_app, name="dq")
 
@@ -98,6 +102,27 @@ def _init_logging() -> None:
 def version() -> None:
     """Print the package version."""
     typer.echo(__version__)
+
+
+@lake_app.command("compact-bondcentral")
+def compact_bondcentral(
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Share byte-identical pages on disk.")
+    ] = False,
+    before: Annotated[
+        dt.datetime | None,
+        typer.Option(formats=["%Y-%m-%d"], help="Exclusive snapshot cutoff (default today, IST)."),
+    ] = None,
+) -> None:
+    """Preview or apply lossless hard-link compaction to older BondCentral snapshots."""
+    root = get_settings().data_dir / "raw" / BondCentralSource.name
+    total_pages = total_bytes = 0
+    for old, current in pairwise(snapshot_dirs(root, before=_day(before))):
+        pages, size = compact_snapshot(old, current, apply=apply)
+        total_pages += pages
+        total_bytes += size
+    action = "Shared" if apply else "Can share"
+    typer.echo(f"{action} {total_pages:,} duplicate pages ({total_bytes / 2**30:.2f} GiB).")
 
 
 @db_app.command("init")
@@ -236,7 +261,9 @@ def ingest_catch_up(
     ] = None,
     max_gap_days: Annotated[
         int,
-        typer.Option(help="Cap how many days back a gap-fill reaches (runaway-backfill guard)."),
+        typer.Option(
+            min=0, help="Cap how many days back a gap-fill reaches (runaway-backfill guard)."
+        ),
     ] = DEFAULT_MAX_GAP_DAYS,
 ) -> None:
     """Self-healing daily run for schedulers: gap-fill missed date-series days + refresh snapshots.

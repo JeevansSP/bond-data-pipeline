@@ -30,9 +30,11 @@ import datetime as dt
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, select
+from sqlalchemy import Date, and_, case, cast, func, or_, select
+from sqlalchemy.orm import aliased
 
 from bonds.calendar import business_days
+from bonds.curves import GSEC_PAR
 from bonds.logging import get_logger
 from bonds.pipelines.base import PipelineResult
 from bonds.pipelines.bond_report import NseBondReportPipeline
@@ -40,13 +42,17 @@ from bonds.pipelines.corporate_trade import (
     BseCorporateTradePipeline,
     NseCorporateTradePipeline,
 )
+from bonds.pipelines.liquidity import LIQUIDITY_LOOKBACK_DAYS, LiquidityPipeline
 from bonds.pipelines.liquidity import SOURCE as DERIVED_SOURCE
-from bonds.pipelines.liquidity import LiquidityPipeline
 from bonds.pipelines.public_issue import PublicIssuePipeline
 from bonds.pipelines.rbi_auction import RbiAuctionPipeline
 from bonds.pipelines.rbi_auction_result import RbiAuctionResultPipeline
 from bonds.pipelines.sovereign_valuation import DEFAULT_PRODUCTS, SovereignValuationPipeline
-from bonds.pipelines.spread_matrix import SpreadMatrixPipeline
+from bonds.pipelines.spread_matrix import (
+    DEFAULT_LOOKBACK_DAYS,
+    SpreadMatrixPipeline,
+    stored_lookback,
+)
 from bonds.pipelines.trade import TradePipeline
 from bonds.pipelines.universe import UniversePipeline
 from bonds.pipelines.yield_curve import DEFAULT_CURVE_PRODUCTS, YieldCurvePipeline
@@ -60,7 +66,7 @@ from bonds.sources.nse_trade_settlement import NseTradeSettlementSource
 from bonds.sources.rbi import RbiSource
 from bonds.storage import Database
 from bonds.storage.repositories import DatasetProgress, IngestionRunRepository
-from bonds.storage.schema import IngestionRun
+from bonds.storage.schema import IngestionRun, YieldCurve
 
 logger = get_logger(__name__)
 
@@ -117,7 +123,11 @@ def dataset_start(progress: DatasetProgress, *, as_of: dt.date, max_gap_days: in
     """
     floor = as_of - dt.timedelta(days=max_gap_days)
     start = bounded_start(progress.processed_through, as_of=as_of, max_gap_days=max_gap_days)
-    for retry in (progress.earliest_failed, progress.earliest_recent_skip):
+    for retry in (
+        progress.earliest_failed,
+        progress.earliest_retryable_failure,
+        progress.earliest_recent_skip,
+    ):
         if retry is not None and floor <= retry < start:
             start = retry
     return start
@@ -145,10 +155,14 @@ def series_start(
     (FBIL valuations vs FBIL curves, NSE session summaries vs NSE trade-level windows) without
     one pipeline's laggard dragging the other's start back.
     """
-    skip_retry_cutoff = as_of - dt.timedelta(days=skip_retry_days)
+    floor = as_of - dt.timedelta(days=max_gap_days)
+    skip_retry_cutoff = max(floor, as_of - dt.timedelta(days=skip_retry_days))
     with database.session() as session:
         progress = IngestionRunRepository(session).dataset_progress(
-            source, skip_retry_cutoff=skip_retry_cutoff
+            source,
+            skip_retry_cutoff=skip_retry_cutoff,
+            as_of=as_of,
+            retry_floor=floor,
         )
     expected = tuple(expected_datasets)
     if expected:
@@ -159,7 +173,6 @@ def series_start(
     if not progress:
         return bounded_start(None, as_of=as_of, max_gap_days=max_gap_days)
 
-    floor = as_of - dt.timedelta(days=max_gap_days)
     starts: dict[str, dt.date] = {}
     for dataset, p in progress.items():
         start = dataset_start(p, as_of=as_of, max_gap_days=max_gap_days)
@@ -188,6 +201,67 @@ def series_start(
     return min(starts.values())
 
 
+def _stale_derived_days(
+    database: Database, dataset: str, *, floor: dt.date, as_of: dt.date
+) -> list[dt.date]:
+    """Find stored snapshots whose input tapes or par curve arrived after computation began."""
+    product = aliased(IngestionRun)
+    feed = aliased(IngestionRun)
+    trade_datasets = [_BSE_CORP_TRADES_DATASET, _NSE_CORP_TRADES_DATASET]
+    if dataset == _LIQUIDITY_DATASET:
+        trade_datasets.extend(["ccil.trades", "nse_cbm.trades", "nse.trades"])
+        oldest_excluded = product.run_date - LIQUIDITY_LOOKBACK_DAYS
+    else:
+        oldest_excluded = product.run_date - func.coalesce(
+            stored_lookback(product.run_date), DEFAULT_LOOKBACK_DAYS
+        )
+    # NSE audits the END of a Monday-anchored replacement window. A Friday load can
+    # change Monday's prints, even though its audit date is later than Monday.
+    window_start = case(
+        (
+            feed.dataset == _NSE_CORP_TRADES_DATASET,
+            cast(func.date_trunc("week", feed.run_date), Date),
+        ),
+        else_=feed.run_date,
+    )
+    overlaps = and_(
+        feed.dataset.in_(trade_datasets),
+        feed.run_date > oldest_excluded,
+        window_start <= product.run_date,
+    )
+    if dataset == _SPREAD_MATRIX_DATASET:
+        # The spread grid uses the last published par curve on or before its quote date.
+        curve_date = (
+            select(func.max(YieldCurve.quote_date))
+            .where(
+                YieldCurve.curve == GSEC_PAR,
+                YieldCurve.quote_date <= product.run_date,
+                YieldCurve.superseded_at.is_(None),
+            )
+            .correlate(product)
+            .scalar_subquery()
+        )
+        overlaps = or_(
+            overlaps, and_(feed.dataset == "fbil.curve.gsec", feed.run_date == curve_date)
+        )
+    changed = (
+        select(feed.id)
+        .where(feed.status == "success", feed.finished_at > product.started_at, overlaps)
+        .exists()
+    )
+    with database.session() as session:
+        return list(
+            session.scalars(
+                select(product.run_date).where(
+                    product.source == DERIVED_SOURCE,
+                    product.dataset == dataset,
+                    product.run_date.between(floor, as_of),
+                    changed,
+                )
+            )
+        )
+
+
 def derived_days(
     database: Database, dataset: str, *, as_of: dt.date, max_gap_days: int
 ) -> list[dt.date]:
@@ -205,10 +279,16 @@ def derived_days(
         max_gap_days=max_gap_days,
         expected_datasets=[dataset],
     )
-    days = list(business_days(start, as_of)) if start <= as_of else []
-    if not days or days[-1] != as_of:
-        days.append(as_of)
-    return days
+    days = set(business_days(start, as_of)) if start <= as_of else set()
+    days.add(as_of)
+    # Audit timestamps survive process restarts. This also repairs snapshots made by
+    # older versions, including Sunday snapshots that have already been published.
+    days.update(
+        _stale_derived_days(
+            database, dataset, floor=as_of - dt.timedelta(days=max_gap_days), as_of=as_of
+        )
+    )
+    return sorted(days)
 
 
 def latest_half_yearly_snapshot(as_of: dt.date) -> dt.date:
@@ -388,7 +468,7 @@ def catch_up(
             database, _LIQUIDITY_DATASET, as_of=as_of, max_gap_days=max_gap_days
         )
     ]
-    spread_matrix = SpreadMatrixPipeline(database)
+    spread_matrix = SpreadMatrixPipeline(database, lookback_days=None)
     groups["Spread matrix · derived"] = [
         spread_matrix.run(day)
         for day in derived_days(

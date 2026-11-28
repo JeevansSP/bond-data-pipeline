@@ -177,3 +177,15 @@ def test_zero_row_success_still_yields_to_a_real_success(db: Database) -> None:
         ).scalar_one()
     assert row.status == "success"
     assert row.rows_ingested == 42
+
+
+def test_old_failure_and_future_load_do_not_hide_a_retryable_day(db: Database) -> None:
+    dataset = f"{SOURCE}.trades"
+    _record(db, dataset, AS_OF - dt.timedelta(days=90), "failed")
+    retry = AS_OF - dt.timedelta(days=2)
+    _record(db, dataset, retry, "failed")
+    _record(db, dataset, AS_OF, "success")
+    _record(db, dataset, AS_OF + dt.timedelta(days=60), "success")
+    assert series_start(db, SOURCE, as_of=AS_OF, max_gap_days=30) == retry
+    _record(db, dataset, retry, "success")
+    assert series_start(db, SOURCE, as_of=AS_OF, max_gap_days=30) == AS_OF + dt.timedelta(days=1)

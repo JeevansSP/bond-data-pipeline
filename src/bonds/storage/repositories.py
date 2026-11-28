@@ -9,9 +9,11 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from operator import attrgetter
+from typing import TYPE_CHECKING, Final, cast
 
-from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, tuple_, update
+from psycopg import sql
+from sqlalchemy import CursorResult, and_, case, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -28,6 +30,8 @@ from bonds.models import (
 )
 
 if TYPE_CHECKING:
+    from psycopg import Connection
+
     # Annotation-only: a runtime import would create a cycle (bonds.quality's __init__ imports
     # the inspector, which imports this module) that bites any caller importing bonds.storage
     # before bonds.quality.
@@ -268,53 +272,92 @@ class CorporateTradeRepository:
     def replace_window(
         self, source: str, start: dt.date, end: dt.date, trades: list[CorporateTradeRecord]
     ) -> int:
-        """Replace ``source``'s rows in ``[start, end]`` with ``trades``; returns rows written."""
-        result = self._session.execute(
-            delete(CorporateTrade).where(
-                CorporateTrade.source == source,
-                CorporateTrade.trade_date >= start,
-                CorporateTrade.trade_date <= end,
+        """Replace changed days in the source window and return its accepted input row count."""
+        # Serialize overlapping replacements, even when the old window is empty and DELETE
+        # would lock no rows. Different exchanges can load independently.
+        self._session.execute(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtext("bonds.corporate_trades"), func.hashtext(source)
+                )
             )
         )
-        deleted = result.rowcount if isinstance(result, CursorResult) else 0
-        if deleted:
-            logger.info(
-                "corporate_trades.replaced",
-                source=source,
-                start=start.isoformat(),
-                end=end.isoformat(),
-                deleted=deleted,
+        has_existing = self._session.scalar(
+            select(
+                select(CorporateTrade.id)
+                .where(
+                    CorporateTrade.source == source, CorporateTrade.trade_date.between(start, end)
+                )
+                .exists()
             )
-        rows = [
-            {
-                "isin": t.isin,
-                "trade_date": t.trade_date,
-                "source": t.source,
-                "trade_time": t.trade_time,
-                "listed": t.listed,
-                "deal_type": t.deal_type,
-                "seller_deal_type": t.seller_deal_type,
-                "buyer_deal_type": t.buyer_deal_type,
-                "issuer": t.issuer,
-                "description": t.description,
-                "coupon": t.coupon,
-                "price": t.price,
-                "trade_yield": t.trade_yield,
-                "yield_type": t.yield_type,
-                "outside_yield_range": t.outside_yield_range,
-                "put_call_date": t.put_call_date,
-                "trade_value_lakh": t.trade_value_lakh,
-                "settlement_date": t.settlement_date,
-                "settlement_status": t.settlement_status,
-                "venue": t.venue,
-                "remarks": t.remarks,
-            }
-            for t in trades
-            if start <= t.trade_date <= end  # never write outside the window being replaced
-        ]
-        for chunk in _chunks(rows):
-            self._session.execute(pg_insert(CorporateTrade).values(list(chunk)))
-        return len(rows)
+        )
+        # The domain fields are the payload columns. Postgres supplies id and loaded_at.
+        columns = tuple(CorporateTradeRecord.model_fields)
+        fields = sql.SQL(", ").join(map(sql.Identifier, columns))
+        values = attrgetter(*columns)
+        conn = cast(
+            "Connection[tuple[object, ...]]",
+            self._session.connection().connection.driver_connection,
+        )
+        # COPY uses the session transaction, so the audit, deletion and load commit together.
+        with conn.cursor() as cursor:
+            target = sql.Identifier("corporate_trades")
+            if has_existing:
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE TEMP TABLE incoming_corporate_trades ON COMMIT DROP AS "
+                        "SELECT {} FROM corporate_trades WITH NO DATA"
+                    ).format(fields)
+                )
+                target = sql.Identifier("pg_temp", "incoming_corporate_trades")
+            received = 0
+            with cursor.copy(sql.SQL("COPY {} ({}) FROM STDIN").format(target, fields)) as copy:
+                for trade in trades:
+                    if start <= trade.trade_date <= end:
+                        if trade.source != source:
+                            raise ValueError(f"Expected {source} trade, received {trade.source}")
+                        copy.write_row(values(trade))
+                        received += 1
+            if has_existing:
+                # A weekly file overlaps prior daily loads. Compare the multiset of all
+                # published fields, so reordering, identical prints and corrections are
+                # handled exactly. A missing day in a replacement also appears in the delta.
+                cursor.execute(
+                    sql.SQL("""
+                    SELECT DISTINCT trade_date FROM (
+                        SELECT trade_date FROM (
+                            SELECT {fields}, 1 AS copies FROM corporate_trades
+                             WHERE source = %s AND trade_date BETWEEN %s AND %s
+                            UNION ALL
+                            SELECT {fields}, -1 AS copies FROM {incoming}
+                        ) AS versions
+                        GROUP BY {fields} HAVING sum(copies) <> 0
+                    ) AS differences
+                """).format(fields=fields, incoming=target),
+                    (source, start, end),
+                )
+                days = [row[0] for row in cursor.fetchall()]
+                if days:
+                    cursor.execute(
+                        "DELETE FROM corporate_trades WHERE source = %s AND trade_date = ANY(%s)",
+                        (source, days),
+                    )
+                    cursor.execute(
+                        sql.SQL(
+                            "INSERT INTO corporate_trades ({0}) SELECT {0} FROM {1} "
+                            "WHERE trade_date = ANY(%s)"
+                        ).format(fields, target),
+                        (days,),
+                    )
+                cursor.execute(sql.SQL("DROP TABLE {}").format(target))
+                logger.info(
+                    "corporate_trades.replaced",
+                    source=source,
+                    changed_days=len(days),
+                    start=start.isoformat(),
+                    end=end.isoformat(),
+                )
+        return received
 
 
 def _security_row(r: SecurityRecord, *, seen_on: dt.date) -> dict[str, object]:
@@ -603,7 +646,12 @@ class IngestionRunRepository:
         ).scalar_one_or_none()
 
     def dataset_progress(
-        self, source: str, *, skip_retry_cutoff: dt.date
+        self,
+        source: str,
+        *,
+        skip_retry_cutoff: dt.date,
+        as_of: dt.date = dt.date.max,
+        retry_floor: dt.date = dt.date.min,
     ) -> dict[str, DatasetProgress]:
         """Per-dataset gap-fill facts for every dataset ``source`` has ever written.
 
@@ -623,6 +671,10 @@ class IngestionRunRepository:
         rows = self._session.execute(
             select(
                 IngestionRun.dataset,
+                func.min(IngestionRun.run_date).filter(
+                    IngestionRun.status == "failed",
+                    IngestionRun.run_date >= retry_floor,
+                ),
                 func.max(
                     case((IngestionRun.status.in_(("success", "skipped")), IngestionRun.run_date))
                 ),
@@ -639,7 +691,7 @@ class IngestionRunRepository:
                     )
                 ),
             )
-            .where(IngestionRun.source == source)
+            .where(IngestionRun.source == source, IngestionRun.run_date <= as_of)
             .group_by(IngestionRun.dataset)
         ).all()
         return {
@@ -647,8 +699,9 @@ class IngestionRunRepository:
                 processed_through=processed,
                 earliest_failed=failed,
                 earliest_recent_skip=recent_skip,
+                earliest_retryable_failure=retryable,
             )
-            for dataset, processed, failed, recent_skip in rows
+            for dataset, retryable, processed, failed, recent_skip in rows
         }
 
 
@@ -662,6 +715,9 @@ class DatasetProgress:
     """Oldest run_date still marked failed (``None`` if none)."""
     earliest_recent_skip: dt.date | None
     """Oldest skipped run_date on/after the retry cutoff (``None`` if none)."""
+
+    earliest_retryable_failure: dt.date | None = None
+    """Oldest failure inside the reachable window, even if an older failure still exists."""
 
 
 class PublicIssueRepository:

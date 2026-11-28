@@ -24,8 +24,18 @@ Source-by-source data mapping (endpoints, schemas, quirks) lives in [`docs/resea
 | `corporate_spread_matrix` | **derived** — daily rating × tenor spread grid on FIMMDA's buckets, from actual prints | computed from `corporate_trades` + `yield_curves` | per quote date |
 | `ingestion_runs`, `etl_file_metrics`, `data_quality_checks` | audit trail of every load, ETL funnel, persisted DQ verdicts | — | per run |
 
-Every raw artifact (xlsx/CSV/JSON) is landed verbatim under `data/raw/<source>/` before parsing;
-loads are lake-first, so backfills re-read the lake instead of re-downloading.
+The pipeline lands source workbooks, CSVs and JSON pages under `data/raw/<source>/`.
+Date-series backfills reuse landed files. BondCentral stores dated JSON snapshots. After a
+pull, it hard-links byte-identical pages to the previous snapshot. Treat these files as immutable.
+A manual correction should replace the file atomically because an in-place edit affects every
+path sharing the same inode. The directory name records the snapshot date.
+
+Preview historical savings with `uv run bonds lake compact-bondcentral`. Add `--apply` to
+compact completed dates. The default cutoff excludes today (IST).
+
+Corporate-trade loads use PostgreSQL `COPY`. When a window overlaps an earlier load, the
+loader compares every published field and the number of copies of each trade. It replaces
+only changed dates. Audit row counts still describe the full accepted window.
 
 ## Tech stack
 
@@ -115,11 +125,13 @@ Browse the data in **DBeaver** → `localhost:5418`, db/user/pass `bonds` (see `
 ## Scheduling
 
 `scripts/run_daily_ingest.sh` runs `bonds ingest catch-up` under a single-instance lock: it starts
-the Postgres container, holds off idle sleep (macOS `caffeinate`), ingests, then **stops the
-container again** on exit. Installed as a launchd agent (13:00 IST daily + on-load catch-up after
+Postgres when needed and holds off idle sleep with macOS `caffeinate`. On exit it stops a
+container it started. Installed as a launchd agent (13:00 IST daily + on-load catch-up after
 downtime) — see [`scripts/README.md`](scripts/README.md) for launchd/systemd installation. Missed
 days self-heal: `catch-up` resumes each date-series dataset from its last audited run, bounded to
-30 days, and retries recent skips/failures. The half-yearly CDSL snapshot (31-Mar / 30-Sep) rides
+30 days, and retries recent skips/failures. Within that window it also recomputes existing
+liquidity and spread dates when overlapping trade feeds arrive late. A late FBIL par curve
+also triggers a spread refresh. The half-yearly CDSL snapshot (31-Mar / 30-Sep) rides
 along: `catch-up` re-attempts the latest due report date until it publishes, then leaves it alone
 for six months.
 

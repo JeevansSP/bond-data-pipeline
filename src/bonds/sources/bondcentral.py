@@ -24,26 +24,17 @@ from bonds.logging import get_logger
 from bonds.models import InstrumentType, SecurityRecord, normalize_interest_type
 from bonds.quality.metrics import MetricsCollector
 from bonds.sources.base import SourceError, SourceUnreachable
+from bonds.storage.bondcentral_pages import compact_snapshot, snapshot_dirs, write_page
 
 logger = get_logger(__name__)
 
 _URL: Final = "https://api.bondcentral.in/securities/"
 _ORIGIN: Final = "https://bondcentral.in"
 _MAX_PAGE_SIZE: Final = 100
-# BondCentral persistently 500s on several ~100-record windows (~6 of 256 pages observed, ~2.4%,
-# the same pages every day). Almost every record in them is fine: each broken window holds ONE
-# record the API cannot serialise, and any page containing it 500s whatever the page size
-# (verified 2026-09-19 — page 253 @100 -> 500; pages 2521-2530 @10 -> the same 100 ISINs in the
-# same order except 2523; records 25221-25230 @1 -> all 200 except 25223). So a failed page is
-# re-read down a ladder of sizes, 100 -> 10 -> 1, and only the unserialisable records are lost:
-# ~7 a day instead of ~600. The skip cap still trips a genuine outage (>~12% of pages failing):
-# once the previous page has failed as well, sub-paging gives up on a page as soon as its first
-# sub-page fails, so an outage costs one extra request per page, not ten. (A page whose
-# predecessor succeeded gets all its sub-pages tried — the feed was demonstrably up one request
-# ago, so a failing first slice is a broken slice, not an outage; the first live run lost 90 good
-# records of page 200 to bailing on its first slice.)
+# A record the API cannot serialize makes any page containing it return 500. Descend
+# through aligned slices to retain every other record. Replaying the 2026-11-19 failures
+# on pages 2..421 took 6,880 probes at 100/25/5/1, versus 7,680 at 100/10/1.
 _MAX_SKIPPED_PAGES: Final = 30
-_LADDER_STEP: Final = 10  # a failed page of n records is re-read as 10 pages of n/10
 # A refused or timed-out connection (after the client's own retries) means the host is down, not
 # that a window is broken: a broken window answers 500. Sub-paging such a page only multiplies the
 # wait, and walking the skip budget page by page cost ~18 minutes per run in the 2026-11-03..05
@@ -91,8 +82,7 @@ class BondCentralSource(MetricsCollector):
         if not isinstance(payload, dict):
             raise ValueError(f"page {page}: non-object JSON payload")
         path = self._raw_path(as_of, page, size)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        write_page(path, json.dumps(payload).encode("utf-8"))
         return payload, len(response.content)
 
     def _page_items(
@@ -108,33 +98,54 @@ class BondCentralSource(MetricsCollector):
         try:
             payload, page_bytes = self._fetch_page(page, size, as_of)
         except (httpx.HTTPError, ValueError) as exc:
-            if isinstance(exc, _UNREACHABLE) or not _splittable(size):
+            sub_size = _subpage_size(size)
+            if isinstance(exc, _UNREACHABLE) or sub_size is None:
                 raise
             logger.warning("bondcentral.page_failed", page=page, error=str(exc)[:80])
-            return self._recover_page(page, size, as_of, cause=exc, bail_on_first=not feed_alive)
+            # Page one has no predecessor. Its first slice also returned 500 every day
+            # this week, causing the entire first hundred records to be written off.
+            first_page_500 = (
+                page == 1
+                and isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == 500
+            )
+            return self._recover_page(
+                page,
+                size,
+                as_of,
+                sub_size=sub_size,
+                cause=exc,
+                bail_on_first=not (feed_alive or first_page_500),
+            )
         items: list[dict[str, Any]] = list(payload.get("data") or [])
         return items, page_bytes, dict(payload.get("pagination_info") or {}), 0
 
     def _recover_page(
-        self, page: int, size: int, as_of: dt.date, *, cause: Exception, bail_on_first: bool
+        self,
+        page: int,
+        size: int,
+        as_of: dt.date,
+        *,
+        sub_size: int,
+        cause: Exception,
+        bail_on_first: bool,
     ) -> tuple[list[dict[str, Any]], int, dict[str, Any], int]:
-        """Re-read a failed ``size``-record page as ten pages of ``size / 10``, recursively.
+        """Re-read a failed page as contiguous smaller pages, recursively.
 
-        The API pages a stable ordering, so sub-page ``(page - 1) * 10 + i`` at size ``size / 10``
-        is exactly the ``i``-th slice of ``page``. A slice that fails is itself re-read one rung
-        down, until single records: the one unserialisable record costs one record, not its
-        whole window. ``has_next`` is taken from the last slice (a middle slice's ``has_next``
-        only says the next slice exists); if that slice is lost it falls back to the record
-        count, so a lost tail can never end the crawl early.
+        The API pages a stable ordering. At the smaller size, sub-page
+        ``(page - 1) * count + i`` is the i-th slice of the parent page. Failed slices descend
+        to single records so a serialization error costs only the affected record. The last
+        slice supplies ``has_next``. If it fails, the published record count determines
+        whether to continue.
 
         Raises ``cause`` (the full-page error) when nothing was recovered, or — with
         ``bail_on_first`` — as soon as the first slice fails: with the previous page already
         failed that is the feed being down, not a broken window, and the caller's skip budget
-        must see it rather than burn ten requests per page.
+        accounts for the failed page without probing every descendant.
         """
-        sub_size = size // _LADDER_STEP
-        first = (page - 1) * _LADDER_STEP + 1
-        last = first + _LADDER_STEP - 1
+        count = size // sub_size
+        first = (page - 1) * count + 1
+        last = first + count - 1
         items: list[dict[str, Any]] = []
         total_bytes = lost = 0
         has_next: bool | None = None
@@ -151,10 +162,11 @@ class BondCentralSource(MetricsCollector):
                 if sub == first and bail_on_first:
                     raise cause from exc
                 try:
-                    if not _splittable(sub_size):
+                    next_size = _subpage_size(sub_size)
+                    if next_size is None:
                         raise
                     sub_items, sub_bytes, info, sub_lost = self._recover_page(
-                        sub, sub_size, as_of, cause=exc, bail_on_first=False
+                        sub, sub_size, as_of, sub_size=next_size, cause=exc, bail_on_first=False
                     )
                 except (httpx.HTTPError, ValueError) as sub_exc:
                     if isinstance(sub_exc, _UNREACHABLE):
@@ -277,6 +289,17 @@ class BondCentralSource(MetricsCollector):
                 skipped=skipped_pages,
                 records_lost_in_recovered_pages=lost_records,
             )
+        if total_items:
+            directory = self._raw_path(as_of, 1, size).parent
+            try:
+                previous = snapshot_dirs(directory.parent, before=as_of)
+                if previous:
+                    pages, saved = compact_snapshot(previous[-1], directory, apply=True)
+                    logger.info("bondcentral.compacted", shared_pages=pages, bytes_saved=saved)
+            except OSError as exc:
+                # Every raw response has already landed. A maintenance failure can be
+                # retried with the lake command independently of the warehouse load.
+                logger.warning("bondcentral.compaction_deferred", error=str(exc))
         self.add_metric(
             "universe",
             bytes_downloaded=total_bytes,
@@ -310,9 +333,13 @@ class BondCentralSource(MetricsCollector):
         return record
 
 
-def _splittable(size: int) -> bool:
-    """Whether a failed page of ``size`` records can be re-read as ten smaller pages."""
-    return size >= _LADDER_STEP and size % _LADDER_STEP == 0
+def _subpage_size(size: int) -> int | None:
+    """Next aligned slice size, retaining decade splits for custom page sizes."""
+    if size == 100:
+        return 25
+    if size in (25, 5):
+        return size // 5
+    return size // 10 if size >= 10 and size % 10 == 0 else None
 
 
 # ---------------------------------------------------------------------- parsing

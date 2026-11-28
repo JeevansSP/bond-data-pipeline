@@ -19,14 +19,16 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, Final, cast
 
-from sqlalchemy import CursorResult, text
-from sqlalchemy.orm import Session
+from sqlalchemy import CursorResult, select, text
+from sqlalchemy.orm import InstrumentedAttribute, Session
+from sqlalchemy.sql.selectable import ScalarSelect
 
 from bonds.curves import GSEC_PAR, CurveUnavailable, latest_curve_date, load_curve
 from bonds.logging import get_logger
 from bonds.pipelines.base import PipelineResult, execute_run
 from bonds.sources.base import DataUnavailable
 from bonds.storage import Database
+from bonds.storage.schema import CorporateSpreadPoint
 from bonds.valuation import normalize_rating
 
 logger = get_logger(__name__)
@@ -60,12 +62,25 @@ def bucket_for(tenor_years: float) -> float:
     return min(TENOR_BUCKETS, key=lambda b: abs(b - tenor_years))
 
 
+def stored_lookback(quote_date: dt.date | InstrumentedAttribute[dt.date]) -> ScalarSelect[int]:
+    """The lookback shared by all cells of the published grid, or SQL NULL for an empty grid."""
+    return (
+        select(CorporateSpreadPoint.lookback_days)
+        .where(CorporateSpreadPoint.quote_date == quote_date)
+        .correlate_except(CorporateSpreadPoint)
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 class SpreadMatrixPipeline:
     """Recompute ``corporate_spread_matrix`` for one quote date."""
 
     dataset: Final = DATASET
 
-    def __init__(self, database: Database, *, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> None:
+    def __init__(
+        self, database: Database, *, lookback_days: int | None = DEFAULT_LOOKBACK_DAYS
+    ) -> None:
         self._db = database
         self._lookback_days = lookback_days
 
@@ -87,11 +102,15 @@ class SpreadMatrixPipeline:
             except CurveUnavailable as exc:
                 raise DataUnavailable(str(exc)) from exc
 
+            lookback = self._lookback_days
+            if lookback is None:
+                saved = session.scalar(select(stored_lookback(quote_date)))
+                lookback = DEFAULT_LOOKBACK_DAYS if saved is None else saved
             session.execute(
                 text("DELETE FROM corporate_spread_matrix WHERE quote_date = :d"),
                 {"d": quote_date},
             )
-            cells = self._aggregate_cells(session, quote_date)
+            cells = self._aggregate_cells(session, quote_date, lookback)
             written = 0
             for cell in cells:
                 cg_yield = curve.yield_at(cell["tenor_bucket"])
@@ -114,7 +133,7 @@ class SpreadMatrixPipeline:
                         "quote_date": quote_date,
                         "cg_yield_pct": cg_yield,
                         "spread_bp": (cell["wavg_yield_pct"] - cg_yield) * 100.0,
-                        "lookback_days": self._lookback_days,
+                        "lookback_days": lookback,
                     },
                 )
                 written += 1
@@ -128,7 +147,9 @@ class SpreadMatrixPipeline:
 
         return execute_run(self._db, source=SOURCE, dataset=DATASET, run_date=quote_date, work=work)
 
-    def _aggregate_cells(self, session: Session, quote_date: dt.date) -> list[dict[str, Any]]:
+    def _aggregate_cells(
+        self, session: Session, quote_date: dt.date, lookback: int
+    ) -> list[dict[str, Any]]:
         """Notional-weighted yield per (rating notch, tenor bucket) over the trailing window.
 
         The rating is the one in force **on the quote date** (the SCD-2 window), not today's:
@@ -152,7 +173,7 @@ class SpreadMatrixPipeline:
                           JOIN security_attribute_history h
                             ON h.isin = ct.isin AND h.attribute = 'credit_rating'
                            AND h.valid_from <= :quote_date
-                           AND (h.valid_to IS NULL OR h.valid_to > :quote_date)
+                           AND (h.valid_to IS NULL OR h.valid_to >= :quote_date)
                          WHERE ct.trade_date <= :quote_date
                            AND ct.trade_date > CAST(:quote_date AS date) - :lookback
                            AND ct.trade_yield IS NOT NULL
@@ -170,7 +191,7 @@ class SpreadMatrixPipeline:
                 ),
                 {
                     "quote_date": quote_date,
-                    "lookback": self._lookback_days,
+                    "lookback": lookback,
                 },
             ),
         ).all()

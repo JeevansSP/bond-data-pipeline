@@ -125,6 +125,25 @@ def test_spread_is_the_traded_yield_over_the_cg_curve(db: Database) -> None:
     assert cell.spread_bp == pytest.approx(100.0)  # 8.0% - 7.0% = 100bp
 
 
+def test_closed_rating_still_applies_on_its_last_valid_day(db: Database) -> None:
+    _seed(db)
+    with db.session() as s:
+        s.execute(
+            text("UPDATE security_attribute_history SET valid_to = :day WHERE isin = :isin"),
+            {"isin": RATED, "day": QUOTE_DATE},
+        )
+    assert SpreadMatrixPipeline(db).run(QUOTE_DATE).status is RunStatus.SUCCESS
+    assert _cells(db)[("AAA", 5.0)].trade_count == 10
+
+
+def test_automatic_repair_preserves_the_published_lookback(db: Database) -> None:
+    _seed(db)
+    SpreadMatrixPipeline(db, lookback_days=5).run(QUOTE_DATE)
+    assert SpreadMatrixPipeline(db, lookback_days=None).run(QUOTE_DATE).status is RunStatus.SUCCESS
+    cell = _cells(db)[("AAA", 5.0)]
+    assert cell.lookback_days == 5 and cell.trade_count == 5
+
+
 def test_cells_below_the_print_floor_are_not_written(db: Database) -> None:
     # A cell computed from one or two prints is an anecdote. An absent cell is honest.
     _seed(db)
