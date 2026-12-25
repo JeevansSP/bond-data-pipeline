@@ -13,7 +13,7 @@ from bonds.quality.assessment import check_referential_integrity, run_assessment
 from bonds.quality.checks import Level
 from bonds.storage import Database
 from bonds.storage.repositories import TradeRepository
-from bonds.storage.schema import CorporateTrade, Trade, Valuation, YieldCurve
+from bonds.storage.schema import CorporateTrade, EtlFileMetric, Trade, Valuation, YieldCurve
 
 pytestmark = pytest.mark.integration
 
@@ -165,3 +165,38 @@ def test_empty_successful_day_check_is_defined_per_date_series(dated_series: Con
         "empty_successful_days_nse_cbm_trades",
         "empty_successful_days_bse_corp_trades",
     } <= names
+
+
+@pytest.mark.parametrize(
+    ("pulls", "age", "passed"),
+    [
+        # Unchanged for 8 days: one past the limit.
+        ([(1, 900), (5, 900), (9, 900)], 8, False),
+        # Exactly at the limit.
+        ([(1, 900), (8, 900)], 7, True),
+        # A pull that lost pages and then reverted is not new data.
+        ([(1, 900), (8, 850), (9, 900)], 8, False),
+        # New content resets the age.
+        ([(1, 900), (9, 950)], 0, True),
+    ],
+)
+def test_freshness_catches_an_unchanged_bondcentral_snapshot(
+    dated_series: Connection, pulls: list[tuple[int, int]], age: int, passed: bool
+) -> None:
+    from bonds.quality.assessment import check_freshness
+
+    for day, size in pulls:
+        dated_series.execute(
+            insert(EtlFileMetric).values(
+                source="bondcentral",
+                dataset="bondcentral.universe",
+                run_date=dt.date(2099, 6, day),
+                artifact="universe",
+                bytes_downloaded=size,
+                rows_extracted=size // 10,
+            )
+        )
+    check = {c.name: c for c in check_freshness(dated_series)}["unchanged_snapshot_bondcentral"]
+    assert check.level is Level.WARN
+    assert check.observed == age
+    assert check.passed is passed

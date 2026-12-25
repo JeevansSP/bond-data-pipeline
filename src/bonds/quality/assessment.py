@@ -32,6 +32,10 @@ MIN_CURVE_POINTS_PER_DAY = 20
 # 8 days clears a weekend plus a holiday cluster; the CCIL/BSE outages that motivated this ran
 # to 21 days.
 MAX_SERIES_LAG_DAYS = 8
+# How long BondCentral may serve an unchanged universe before the master counts as stale. The host
+# answers 200 with the same bytes for weeks (2026-11-21 to 2026-12-24 at least), so every run says
+# SUCCESS and only the content shows that nothing new arrived.
+MAX_UNCHANGED_SNAPSHOT_DAYS = 7
 # Window for the empty-successful-day check (below).
 EMPTY_SUCCESS_WINDOW_DAYS = 60
 _SOVEREIGN = ("GSEC", "SDL", "TBILL", "STRIPS")
@@ -638,7 +642,52 @@ def check_freshness(conn: Connection) -> list[QualityCheck]:
                 ),
             )
         )
+    checks.extend(_check_universe_snapshot_age(conn))
     return checks
+
+
+def _check_universe_snapshot_age(conn: Connection) -> list[QualityCheck]:
+    """The BondCentral universe must change now and then, not merely download successfully.
+
+    The fingerprint is the audited (bytes, rows) of each pull. The age runs from the *first* pull
+    with the latest fingerprint, not from the last change: a day that loses a few pages differs
+    from its neighbours and then reverts, which is not new data. A change in how many broken
+    records a pull recovers does alter the fingerprint, so the age is a lower bound.
+
+    WARN, not ERROR: the fault is upstream and can last for months, and a permanent exit 1 would
+    hide the errors that can be fixed here.
+    """
+    row = conn.execute(
+        text(
+            """
+            WITH pulls AS (
+                SELECT run_date, bytes_downloaded, rows_extracted
+                  FROM etl_file_metrics
+                 WHERE dataset = 'bondcentral.universe' AND artifact = 'universe'
+            ), latest AS (
+                SELECT * FROM pulls ORDER BY run_date DESC LIMIT 1
+            )
+            SELECT latest.run_date AS newest, min(pulls.run_date) AS unchanged_since
+              FROM latest JOIN pulls USING (bytes_downloaded, rows_extracted)
+             GROUP BY latest.run_date
+            """
+        )
+    ).one_or_none()
+    if row is None:  # the universe was never pulled: nothing to assess
+        return []
+    age = (row.newest - row.unchanged_since).days
+    return [
+        QualityCheck(
+            "unchanged_snapshot_bondcentral",
+            Level.WARN,
+            passed=age <= MAX_UNCHANGED_SNAPSHOT_DAYS,
+            observed=float(age),
+            detail=(
+                f"days BondCentral served the same universe: {row.unchanged_since.isoformat()} "
+                f"to {row.newest.isoformat()} (limit {MAX_UNCHANGED_SNAPSHOT_DAYS}d)"
+            ),
+        )
+    ]
 
 
 def check_derived_products(conn: Connection) -> list[QualityCheck]:

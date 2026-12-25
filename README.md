@@ -157,7 +157,9 @@ Two layers, both persisted:
   recorded per loaded window), CCIL-vs-FBIL cross-source price reconciliation, closed-vocabulary
   checks (`interest_type`, SDL issuer, sovereign instrument type vs ISIN form), and **freshness**
   — every daily series must stay within 8 days of the newest date anywhere in the warehouse, and
-  no date-series run may be recorded `success` with zero rows. Exits 1 on any ERROR.
+  no date-series run may be recorded `success` with zero rows. It also warns when BondCentral
+  serves an unchanged universe for more than 7 days, because those pulls still record `success`.
+  Exits 1 on any ERROR.
 
 `CHECK` constraints back-stop bad prices/YTMs at the DB. Use the **`active_securities`** view as
 the investable universe — it excludes matured and non-ACTIVE securities (the ladder must never
